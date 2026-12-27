@@ -27,6 +27,22 @@ const MAX_SERVER_WAIT = 50;
 /** Gap between polls when a filter rules out the long-poll endpoint. */
 const FILTERED_POLL_INTERVAL_MS = 2000;
 
+/** A 429 inside a wait with no Retry-After pauses this long (seconds). */
+const DEFAULT_BACKOFF = 5;
+/** A longer Retry-After is a real limit (the free-tier cap, say) and is thrown. */
+const MAX_BACKOFF = 30;
+
+/** Filter options, camelCase, and the query parameter each one becomes. */
+const TEXT_FILTERS = [
+  ["from", "from"], ["subject", "subject"], ["q", "q"], ["to", "to"], ["body", "body"],
+  ["excludeFrom", "exclude_from"], ["excludeSubject", "exclude_subject"],
+  ["attachmentName", "attachment_name"], ["attachmentType", "attachment_type"],
+  ["since", "since"], ["until", "until"],
+];
+const BOOLEAN_FILTERS = [
+  ["hasAttachments", "has_attachments"], ["hasCode", "has_code"], ["hasLink", "has_link"],
+];
+
 class ApiError extends Error {
   constructor(status, detail, extra = {}) {
     let message = `best-tempmail: HTTP ${status}: ${detail}`;
@@ -298,27 +314,25 @@ function createClient(options = {}) {
       }
       query.offset = String(filter.offset);
     }
-    if (filter.from) query.from = filter.from;
-    if (filter.subject) query.subject = filter.subject;
-    if (filter.q) query.q = filter.q;
-    if (filter.since) query.since = filter.since;
-    if (filter.until) query.until = filter.until;
-    if (filter.hasAttachments !== undefined && filter.hasAttachments !== null) {
-      query.has_attachments = filter.hasAttachments ? "true" : "false";
+    for (const [key, param] of TEXT_FILTERS) {
+      if (filter[key]) query[param] = String(filter[key]);
+    }
+    for (const [key, param] of BOOLEAN_FILTERS) {
+      if (filter[key] !== undefined && filter[key] !== null) query[param] = filter[key] ? "true" : "false";
+    }
+    if (filter.order) {
+      if (filter.order !== "newest" && filter.order !== "oldest") {
+        throw new Error(`best-tempmail: order must be "newest" or "oldest", got ${filter.order}`);
+      }
+      query.order = filter.order;
     }
 
     return query;
   }
 
   const isFiltering = (filter = {}) =>
-    Boolean(
-      filter.from ||
-        filter.subject ||
-        filter.q ||
-        filter.since ||
-        filter.until ||
-        filter.hasAttachments !== undefined && filter.hasAttachments !== null
-    );
+    TEXT_FILTERS.some(([key]) => Boolean(filter[key])) ||
+    BOOLEAN_FILTERS.some(([key]) => filter[key] !== undefined && filter[key] !== null);
 
   async function longPollOnce(address, seconds) {
     const data = await call("GET", `/inboxes/${escapeAddress(address)}/wait`, {
@@ -483,32 +497,46 @@ function createClient(options = {}) {
      */
     async waitForMessage(address, options = {}) {
       const timeoutMs = options.timeoutMs ?? 60000;
-      const filter = {
-        limit: 1,
-        from: options.from,
-        subject: options.subject,
-        q: options.q,
-      };
+      const filter = { limit: 1 };
+      for (const [key] of [...TEXT_FILTERS, ...BOOLEAN_FILTERS]) {
+        if (options[key] !== undefined) filter[key] = options[key];
+      }
 
       const startedAt = Date.now();
       const deadline = startedAt + timeoutMs;
 
-      const existing = await this.messages(address, filter);
-      if (existing.messages.length) return existing.messages[0];
+      // A short 429 (too many waits open on one key, normal when specs run in
+      // parallel) means "try again in a moment"; a longer one is a real limit
+      // and is thrown. Resolves to undefined after pausing.
+      const attempt = async (fn) => {
+        try {
+          return await fn();
+        } catch (err) {
+          if (!(err instanceof ApiError) || err.status !== 429) throw err;
+          const pause = err.retryAfter ?? DEFAULT_BACKOFF;
+          if (pause > MAX_BACKOFF) throw err;
+          const left = deadline - Date.now();
+          if (left > 0) await sleep(Math.min(left, pause * 1000));
+          return undefined;
+        }
+      };
+
+      const existing = await attempt(() => this.messages(address, filter));
+      if (existing && existing.messages.length) return existing.messages[0];
 
       const filtered = isFiltering(filter);
 
       while (Date.now() < deadline) {
         if (filtered) {
           await sleep(Math.min(FILTERED_POLL_INTERVAL_MS, deadline - Date.now()));
-          const found = await this.messages(address, filter);
-          if (found.messages.length) return found.messages[0];
+          const found = await attempt(() => this.messages(address, filter));
+          if (found && found.messages.length) return found.messages[0];
           continue;
         }
 
         const remaining = Math.ceil((deadline - Date.now()) / 1000);
         const seconds = Math.max(1, Math.min(MAX_SERVER_WAIT, remaining));
-        const message = await longPollOnce(address, seconds);
+        const message = await attempt(() => longPollOnce(address, seconds));
         if (message) return message;
       }
 

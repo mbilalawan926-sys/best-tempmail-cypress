@@ -155,27 +155,42 @@ export interface BulkCreateOptions {
   lifetimeMinutes?: number;
 }
 
-export interface ListFilter {
-  limit?: number;
-  offset?: number;
+/** Search filters. Text filters match case-insensitively as substrings. */
+export interface MessageFilters {
   from?: string;
   subject?: string;
+  /** Sender, subject or body. */
   q?: string;
+  /** The To address, e.g. "+signup" for plus-addressed mail. */
+  to?: string;
+  body?: string;
+  excludeFrom?: string;
+  excludeSubject?: string;
+  attachmentName?: string;
+  /** Extension or MIME fragment, e.g. "pdf". */
+  attachmentType?: string;
+  /** ISO 8601 time. */
   since?: string;
+  /** ISO 8601 time. */
   until?: string;
   hasAttachments?: boolean;
+  hasCode?: boolean;
+  hasLink?: boolean;
 }
 
-export interface WaitOptions {
-  /**
-   * Narrow which message counts as the one being waited for.
-   *
-   * Worth setting. Without a filter the first message to arrive wins, and in a
-   * real signup a welcome email often beats the verification email.
-   */
-  from?: string;
-  subject?: string;
-  q?: string;
+export interface ListFilter extends MessageFilters {
+  limit?: number;
+  offset?: number;
+  order?: "newest" | "oldest";
+}
+
+/**
+ * Narrow which message counts as the one being waited for.
+ *
+ * Worth setting. Without a filter the first message to arrive wins, and in a
+ * real signup a welcome email often beats the verification email.
+ */
+export interface WaitOptions extends MessageFilters {
   timeoutMs?: number;
 }
 

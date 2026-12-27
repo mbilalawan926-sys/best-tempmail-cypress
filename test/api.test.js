@@ -625,3 +625,64 @@ test("usage maps both the keyed and the keyless shape", async () => {
     }
   );
 });
+
+/* -------------------------------------------------------- 429 inside a wait */
+
+test("a short 429 during a wait pauses and keeps waiting", async () => {
+  let waits = 0;
+  await withServer(
+    (req, res) => {
+      if (req.path.endsWith("/wait")) {
+        waits++;
+        if (waits === 1) {
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
+          return res.end(JSON.stringify({ error: "Too many concurrent wait requests." }));
+        }
+        return json(res, 200, { success: true, message: { id: "m1", subject: "Hi" } });
+      }
+      return json(res, 200, { success: true, messages: [] });
+    },
+    async (client) => {
+      const t = Date.now();
+      const message = await client.waitForMessage("a@b.site", { timeoutMs: 10000 });
+      assert.equal(message.id, "m1");
+      assert.ok(Date.now() - t >= 900, "it should have paused for the Retry-After");
+      assert.equal(waits, 2);
+    }
+  );
+});
+
+test("a long 429 during a wait is thrown at once", async () => {
+  await withServer(
+    (req, res) => {
+      if (req.path.endsWith("/wait")) {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "3600" });
+        return res.end(JSON.stringify({ error: "Daily limit reached." }));
+      }
+      return json(res, 200, { success: true, messages: [] });
+    },
+    async (client) => {
+      const t = Date.now();
+      await assert.rejects(client.waitForMessage("a@b.site", { timeoutMs: 10000 }), (e) => e instanceof ApiError && e.status === 429);
+      assert.ok(Date.now() - t < 2000);
+    }
+  );
+});
+
+test("the newer filters reach the query and make the wait poll the listing", async () => {
+  await withServer(
+    (req, res) => {
+      if (req.path.endsWith("/wait")) assert.fail("a filtered wait must not long-poll");
+      return json(res, 200, { success: true, messages: [{ id: "m1" }] });
+    },
+    async (client, server) => {
+      await client.waitForMessage("a@b.site", { to: "+signup", body: "click", excludeFrom: "news", hasCode: true, hasLink: false });
+      const q = server.requests[0].query;
+      assert.equal(q.get("to"), "+signup");
+      assert.equal(q.get("body"), "click");
+      assert.equal(q.get("exclude_from"), "news");
+      assert.equal(q.get("has_code"), "true");
+      assert.equal(q.get("has_link"), "false");
+    }
+  );
+});
